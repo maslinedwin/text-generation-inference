@@ -57,6 +57,22 @@ class GeneratedText:
 
 
 @dataclass
+class HiddenStates:
+    layer_index: int
+    batch_index: int
+    values: List[float]
+    shape: List[int]
+
+    def to_pb(self) -> generate_pb2.HiddenStates:
+        return generate_pb2.HiddenStates(
+            layer_index=self.layer_index,
+            batch_index=self.batch_index,
+            values=self.values,
+            shape=self.shape,
+        )
+
+
+@dataclass
 class Tokens:
     token_ids: List[int]
     logprobs: List[float]
@@ -91,6 +107,8 @@ class Generation:
     generated_text: Optional[GeneratedText]
     # Optional for now, since it's not yet supported for every model.
     top_tokens: Optional[List[Tokens]]
+    # Optional hidden states from intermediate layers
+    hidden_states: Optional[List[HiddenStates]] = None
 
     def to_pb(self) -> generate_pb2.Generation:
         return generate_pb2.Generation(
@@ -106,5 +124,10 @@ class Generation:
                 [top_tokens.to_pb() for top_tokens in self.top_tokens]
                 if self.top_tokens is not None
                 else None
+            ),
+            hidden_states=(
+                [hs.to_pb() for hs in self.hidden_states]
+                if self.hidden_states is not None
+                else []
             ),
         )

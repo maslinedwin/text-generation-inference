@@ -27,6 +27,7 @@ from text_generation_server.models.types import (
     Tokens,
     Generation,
     GeneratedText,
+    HiddenStates,
 )
 from text_generation_server.pb import generate_pb2
 from text_generation_server.utils import NextTokenChooser, StoppingCriteria, Sampling
@@ -70,6 +71,9 @@ class CausalLMBatch(Batch):
     # Past metadata
     keys_head_dim_last: bool = True
 
+    # Track which requests want hidden states
+    return_hidden_states: List[bool] = None
+
     def to_pb(self) -> generate_pb2.CachedBatch:
         return generate_pb2.CachedBatch(
             id=self.batch_id,
@@ -93,6 +97,7 @@ class CausalLMBatch(Batch):
         top_n_tokens = []
         prefix_offsets = []
         read_offsets = []
+        return_hidden_states = []
         requests_idx_mapping = {}
 
         # Parse batch
@@ -111,6 +116,7 @@ class CausalLMBatch(Batch):
             )
             stopping_criterias.append(stopping_criteria)
             top_n_tokens.append(r.top_n_tokens)
+            return_hidden_states.append(r.return_hidden_states)
             max_truncation = max(max_truncation, r.truncate)
             max_decode_tokens += stopping_criteria.max_new_tokens
             padding_right_offset = max(
@@ -169,6 +175,7 @@ class CausalLMBatch(Batch):
             max_input_length=max_input_length.item(),
             padding_right_offset=padding_right_offset,
             max_tokens=max_tokens,
+            return_hidden_states=return_hidden_states,
         )
 
     @tracer.start_as_current_span("filter")
@@ -660,9 +667,9 @@ class CausalLM(Model):
         return self.batch_class
 
     def forward(
-        self, input_ids, attention_mask, position_ids, past_key_values: Optional = None
+        self, input_ids, attention_mask, position_ids, past_key_values: Optional = None, output_hidden_states: bool = False
     ) -> Tuple[
-        torch.Tensor, Optional[torch.Tensor], List[Tuple[torch.Tensor, torch.Tensor]]
+        torch.Tensor, Optional[torch.Tensor], List[Tuple[torch.Tensor, torch.Tensor]], Optional[Tuple[torch.Tensor, ...]]
     ]:
         # Model Forward
         kwargs = {
@@ -671,6 +678,7 @@ class CausalLM(Model):
             "past_key_values": past_key_values,
             "use_cache": True,
             "return_dict": True,
+            "output_hidden_states": output_hidden_states,
         }
         if self.has_position_ids:
             kwargs["position_ids"] = position_ids
@@ -680,7 +688,9 @@ class CausalLM(Model):
             outputs, speculative_logits = outputs
         else:
             speculative_logits = None
-        return outputs.logits, speculative_logits, outputs.past_key_values
+
+        hidden_states = outputs.hidden_states if output_hidden_states and hasattr(outputs, 'hidden_states') else None
+        return outputs.logits, speculative_logits, outputs.past_key_values, hidden_states
 
     @tracer.start_as_current_span("generate_token")
     def generate_token(
@@ -690,11 +700,15 @@ class CausalLM(Model):
         # slice the attention mask to the correct shape
         attention_mask = batch.attention_mask[:, : -batch.padding_right_offset]
 
-        logits, speculative_logits, past = self.forward(
+        # Check if any request wants hidden states
+        request_hidden_states = any(batch.return_hidden_states) if batch.return_hidden_states else False
+
+        logits, speculative_logits, past, hidden_states = self.forward(
             batch.input_ids,
             attention_mask,
             batch.position_ids,
             batch.past_key_values,
+            output_hidden_states=request_hidden_states,
         )
 
         # Results
@@ -712,6 +726,15 @@ class CausalLM(Model):
 
         start_decode = time.time_ns()
 
+        # Extract hidden states per batch element if requested
+        batch_hidden_states = None
+        if hidden_states is not None and request_hidden_states:
+            # hidden_states is a tuple of (batch_size, seq_len, hidden_dim) tensors
+            # one for each layer (including embedding layer)
+            batch_hidden_states = []
+            for layer_idx, layer_hidden_states in enumerate(hidden_states):
+                batch_hidden_states.append(layer_hidden_states.cpu().float())
+
         # Zipped iterator
         iterator = zip(
             batch.requests,
@@ -725,6 +748,7 @@ class CausalLM(Model):
             batch.top_n_tokens,
             batch_top_token_ids,
             batch_top_token_logprobs,
+            batch.return_hidden_states,
         )
 
         # For each member of the batch
@@ -740,6 +764,7 @@ class CausalLM(Model):
             top_n_tokens,
             top_token_ids,
             top_token_logprobs,
+            return_hs,
         ) in enumerate(iterator):
             # Select next token
             next_token_id, logprobs = next_token_chooser(
@@ -840,6 +865,24 @@ class CausalLM(Model):
                 else:
                     top_tokens = None
 
+                # Extract hidden states for this batch element if requested
+                generation_hidden_states = None
+                if return_hs and batch_hidden_states is not None:
+                    generation_hidden_states = []
+                    for layer_idx, layer_hs in enumerate(batch_hidden_states):
+                        # layer_hs shape: (batch_size, seq_len, hidden_dim)
+                        # Extract only the last token's hidden state for this batch element
+                        hs_values = layer_hs[i, -1, :].flatten().tolist()
+                        hs_shape = [1, layer_hs.shape[-1]]  # (seq_len=1, hidden_dim)
+
+                        hidden_state = HiddenStates(
+                            layer_index=layer_idx,
+                            batch_index=i,
+                            values=hs_values,
+                            shape=hs_shape,
+                        )
+                        generation_hidden_states.append(hidden_state)
+
                 generation = Generation(
                     request.id,
                     prefill_tokens,
@@ -851,6 +894,7 @@ class CausalLM(Model):
                     ),
                     generated_text,
                     top_tokens,
+                    generation_hidden_states,
                 )
 
                 generations.append(generation)

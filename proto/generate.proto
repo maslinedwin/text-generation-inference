@@ -107,6 +107,8 @@ message Request {
     bool prefill_logprobs = 6;
     /// Return most likely n tokens
     uint32 top_n_tokens = 7;
+    /// Return hidden states from intermediate layers
+    bool return_hidden_states = 8;
 }
 
 message Batch {
@@ -159,6 +161,17 @@ message Tokens {
     repeated bool is_special = 4;
 }
 
+message HiddenStates {
+    /// Layer index (0-indexed from first layer after embedding)
+    uint32 layer_index = 1;
+    /// Batch element index
+    uint32 batch_index = 2;
+    /// Hidden state values (flattened)
+    repeated float values = 3;
+    /// Hidden state shape [sequence_length, hidden_dim]
+    repeated uint32 shape = 4;
+}
+
 message Generation {
     /// Request ID
     uint64 request_id = 1;
@@ -169,6 +182,8 @@ message Generation {
     optional GeneratedText generated_text = 4;
     /// Top tokens
     repeated Tokens top_tokens = 5;
+    /// Intermediate hidden states (optional)
+    repeated HiddenStates hidden_states = 6;
 }
 
 message FilterBatchRequest {
