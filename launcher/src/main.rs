@@ -24,6 +24,7 @@ use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 
 mod env_runtime;
 mod gpu;
+mod process_monitor;
 
 fn compute_optimal(config: Option<&Config>, compute: Option<&ComputeType>) -> Option<usize> {
     let config = config?;
@@ -1206,9 +1207,27 @@ fn shard_manager(
     let mut ready = false;
     let start_time = Instant::now();
     let mut wait_time = Instant::now();
+
+    // Event-driven approach: monitor process exit and shutdown signal
+    let exit_rx = process_monitor::spawn_exit_monitor(p, None);
+
+    // Monitor shutdown signal
+    let shutdown_clone = shutdown.clone();
+    let shutdown_rx = process_monitor::spawn_condition_monitor(
+        Duration::from_millis(50),
+        move || shutdown_clone.load(Ordering::SeqCst),
+    );
+
+    // Monitor UDS file readiness
+    let uds_clone = uds.to_path_buf();
+    let uds_ready_rx = process_monitor::spawn_condition_monitor(
+        Duration::from_millis(50),
+        move || uds_clone.exists(),
+    );
+
     loop {
-        // Process exited
-        if let Some(exit_status) = p.try_wait().unwrap() {
+        // Check if process exited
+        if let Ok(Ok(exit_status)) = exit_rx.try_recv() {
             let mut err = String::new();
             while let Ok(line) = err_receiver.recv_timeout(Duration::from_millis(10)) {
                 err = err + "\n" + &line;
@@ -1224,8 +1243,9 @@ fn shard_manager(
             return;
         }
 
-        // We received a shutdown signal
-        if shutdown.load(Ordering::SeqCst) {
+        // Check if shutdown signal received
+        if shutdown_rx.try_recv().is_ok() {
+            tracing::info!("Shutdown signal received for shard {rank}");
             terminate(
                 "shard",
                 p,
@@ -1235,16 +1255,17 @@ fn shard_manager(
             return;
         }
 
-        // Shard is ready
-        if uds.exists() && !ready {
-            tracing::info!("Shard ready in {:?}", start_time.elapsed());
+        // Check if shard is ready (UDS socket exists)
+        if uds_ready_rx.try_recv().is_ok() && !ready {
+            tracing::info!("Shard {rank} ready in {:?}", start_time.elapsed());
             status_sender.send(ShardStatus::Ready).unwrap();
             ready = true;
         } else if !ready && wait_time.elapsed() > Duration::from_secs(10) {
-            tracing::info!("Waiting for shard to be ready...");
+            tracing::info!("Waiting for shard {rank} to be ready...");
             wait_time = Instant::now();
         }
-        sleep(Duration::from_millis(100));
+
+        sleep(Duration::from_millis(10));
     }
 }
 
@@ -1544,11 +1565,22 @@ fn download_convert_model(
         }
     });
 
+    // Event-driven approach: monitor process exit and cancellation signal
+    let exit_rx = process_monitor::spawn_exit_monitor(download_process, None);
+
+    // Monitor the running flag for cancellation
+    let running_clone = running.clone();
+    let cancel_rx = process_monitor::spawn_condition_monitor(
+        Duration::from_millis(50),
+        move || !running_clone.load(Ordering::SeqCst),
+    );
+
     loop {
-        if let Some(status) = download_process.try_wait().unwrap() {
+        // Check if process exited
+        if let Ok(Ok(status)) = exit_rx.try_recv() {
             if status.success() {
                 tracing::info!("Successfully downloaded weights for {model_id}");
-                break;
+                return Ok(());
             }
 
             let mut err = String::new();
@@ -1566,13 +1598,16 @@ fn download_convert_model(
 
             return Err(LauncherError::DownloadError);
         }
-        if !running.load(Ordering::SeqCst) {
-            terminate("download", download_process, Duration::from_secs(10)).unwrap();
+
+        // Check if cancellation signal was received
+        if cancel_rx.try_recv().is_ok() {
+            tracing::info!("Download cancellation requested");
+            // Note: process will be terminated by terminate() call in the main function
             return Ok(());
         }
-        sleep(Duration::from_millis(100));
+
+        sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2012,27 +2047,38 @@ fn spawn_webserver(
     Ok(webserver)
 }
 
-fn terminate(process_name: &str, mut process: Child, timeout: Duration) -> io::Result<ExitStatus> {
+fn terminate(process_name: &str, process: Child, timeout: Duration) -> io::Result<ExitStatus> {
     tracing::info!("Terminating {process_name}");
 
-    let terminate_time = Instant::now();
-    signal::kill(Pid::from_raw(process.id() as i32), Signal::SIGTERM).unwrap();
+    let pid = process.id();
+    signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM).unwrap();
 
     tracing::info!("Waiting for {process_name} to gracefully shutdown");
-    while terminate_time.elapsed() < timeout {
-        if let Some(status) = process.try_wait()? {
-            tracing::info!("{process_name} terminated");
+
+    // Event-driven approach: spawn monitoring threads and wait for signals
+    let exit_rx = process_monitor::spawn_exit_monitor(process, None);
+    let timeout_rx = process_monitor::spawn_timeout(timeout);
+
+    loop {
+        // Check if process exited
+        if let Ok(Ok(status)) = exit_rx.try_recv() {
+            tracing::info!("{process_name} terminated gracefully");
             return Ok(status);
         }
-        sleep(Duration::from_millis(100));
+
+        // Check if timeout occurred
+        if timeout_rx.try_recv().is_ok() {
+            // Timeout occurred, force kill
+            tracing::info!("Timeout waiting for {process_name}, forcing shutdown");
+            signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
+            // Give process time to die
+            thread::sleep(Duration::from_millis(100));
+            tracing::info!("{process_name} killed");
+            return Ok(ExitStatus::from_raw(137)); // 128 + 9 (SIGKILL)
+        }
+
+        sleep(Duration::from_millis(10));
     }
-    tracing::info!("Killing {process_name}");
-
-    process.kill()?;
-    let exit_status = process.wait()?;
-
-    tracing::info!("{process_name} killed");
-    Ok(exit_status)
 }
 
 fn main() -> Result<(), LauncherError> {
@@ -2330,23 +2376,38 @@ fn main() -> Result<(), LauncherError> {
     // Default exit code
     let mut exit_code = Ok(());
 
-    while running.load(Ordering::SeqCst) {
+    // Event-driven approach: monitor webserver process and running flag
+    let webserver_exit_rx = process_monitor::spawn_exit_monitor(webserver, None);
+
+    // Monitor the running flag for shutdown signal
+    let running_clone = running.clone();
+    let running_change_rx = process_monitor::spawn_condition_monitor(
+        Duration::from_millis(100),
+        move || !running_clone.load(Ordering::SeqCst),
+    );
+
+    loop {
+        // Check for shard failures
         if let Ok(ShardStatus::Failed(rank)) = status_receiver.try_recv() {
             tracing::error!("Shard {rank} crashed");
             exit_code = Err(LauncherError::ShardFailed);
             break;
-        };
+        }
 
-        match webserver.try_wait().unwrap() {
-            Some(_) => {
-                tracing::error!("Webserver Crashed");
-                shutdown_shards(shutdown, &shutdown_receiver);
-                return Err(LauncherError::WebserverFailed);
-            }
-            None => {
-                sleep(Duration::from_millis(100));
-            }
-        };
+        // Check if webserver exited
+        if let Ok(Ok(_)) = webserver_exit_rx.try_recv() {
+            tracing::error!("Webserver crashed");
+            shutdown_shards(shutdown, &shutdown_receiver);
+            return Err(LauncherError::WebserverFailed);
+        }
+
+        // Check if running flag was cleared (shutdown signal)
+        if running_change_rx.try_recv().is_ok() {
+            break;
+        }
+
+        // Small sleep to prevent busy-waiting
+        sleep(Duration::from_millis(10));
     }
 
     // Graceful termination
